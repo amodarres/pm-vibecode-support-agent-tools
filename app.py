@@ -282,21 +282,34 @@ def latest_request(order_id: str) -> dict | None:
     return matches[-1] if matches else None
 
 
+def refund_status(order: dict) -> dict:
+    """Where the refund stands now. Both lookup tools return it, because a human
+    can approve or reject a request at any time, outside the conversation."""
+    if order["refunds"]:
+        refund = order["refunds"][-1]
+        return {"state": "refunded", "amount": refund["amount"], "date": refund["date"]}
+    request = latest_request(order["order_id"])
+    if request and request["status"] == "pending":
+        return {"state": "pending human approval", "amount": request["amount"]}
+    if request and request["status"] == "rejected":
+        return {"state": "rejected by the support team", "amount": request["amount"]}
+    return {"state": "no refund"}
+
+
 def get_order(session: Session, order_id: str) -> tuple[dict, str]:
     order = find_order(load_orders(), order_id, session.customer_id)
     session.checked_orders.add(order["order_id"])
-    request = latest_request(order["order_id"])
-    result = {**order, **timing(order)}
-    if request:
-        result["refund_request"] = {k: request[k] for k in ("approval_id", "amount", "status")}
-    return result, "Order belongs to the signed-in customer"
+    return (
+        {**order, **timing(order), "refund_status": refund_status(order)},
+        "Order belongs to the signed-in customer",
+    )
 
 
 def get_shipping_status(session: Session, order_id: str) -> tuple[dict, str]:
     order = find_order(load_orders(), order_id, session.customer_id)
     keys = ("order_id", "status", "expected_delivery_date", "delivered_date")
     return (
-        {**{k: order[k] for k in keys}, **timing(order)},
+        {**{k: order[k] for k in keys}, **timing(order), "refund_status": refund_status(order)},
         "Order belongs to the signed-in customer",
     )
 
@@ -415,16 +428,21 @@ TOOLS = [
     tool_schema(
         "get_order",
         "Get the full details of one of the signed-in customer's orders: items, prices, total, "
-        "dates, status, past refunds and any open refund request. Read only. Use it when the "
+        "dates, delivery status, past refunds and current refund status. Read only. Use it when the "
         "customer asks what is in an order or about a refund, and always before issue_refund. "
+        "Refund status can change at any time because humans approve requests outside this "
+        "conversation, so call it again whenever the customer asks for an update instead of relying "
+        "on an earlier result. "
         "If the customer has not given an order ID, ask for it.",
         {"order_id": ORDER_ID},
     ),
     tool_schema(
         "get_shipping_status",
-        "Get the shipping status, expected delivery date and delivery date of one of the "
-        "signed-in customer's orders. Read only. Use it when the customer only wants to know "
-        "where an order is or when it will arrive. For refunds, use get_order instead.",
+        "Get the shipping status, expected delivery date, delivery date and current refund status "
+        "of one of the signed-in customer's orders. Read only. Use it when the customer wants to "
+        "know where an order is or when it will arrive. Call it again whenever they ask for an "
+        "update. If refund_status says refunded, tell the customer, even if the order is still in "
+        "transit. Before issuing a refund, use get_order instead.",
         {"order_id": ORDER_ID},
     ),
     tool_schema(
