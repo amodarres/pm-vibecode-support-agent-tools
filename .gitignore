@@ -1,0 +1,11 @@
+# Runtime data (created by the app)
+orders.json
+approvals.json
+tickets.json
+trace_log.jsonl
+*.tmp
+
+.venv/
+__pycache__/
+.env
+.streamlit/secrets.toml
