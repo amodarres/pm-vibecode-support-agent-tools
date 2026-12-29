@@ -2,6 +2,7 @@
 orders.json
 approvals.json
 tickets.json
+scenario_drafts.json
 trace_log.jsonl
 *.tmp
 
