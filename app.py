@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -1755,6 +1756,9 @@ def render_escalations() -> None:
 
 GOOD, BAD = "background-color: rgba(46, 160, 67, 0.25)", "background-color: rgba(218, 54, 51, 0.30)"
 CARDS_PER_PAGE = 5
+# The browser sends a table edit a moment after it is made, so a click on a button
+# can arrive before the edit does. Wait this many seconds for it before saving.
+TABLE_EDIT_DELAY = 0.6
 
 CHECK_COLUMNS = ["accept", "item_id", "layer", "check_type", "order_id", "outcome", "amount",
                  "tool", "first", "then", "max", "description"]
@@ -1999,68 +2003,106 @@ def render_needs_data(client, specs: list[dict], state: dict) -> None:
                 st.rerun()
 
 
+def on_card_action(draft_id: str, action: str) -> None:
+    st.session_state.card_action = (draft_id, action)
+
+
+def count(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+def finish_card_action(action: str, draft: dict, edited: dict, errors: list, warnings: list) -> None:
+    """Store the edits and the decision, and leave a message where the reviewer sees it."""
+    name = label(draft)
+    result = "Checks passed." if not errors and not warnings else (
+        f"Checks found {count(len(errors), 'problem')} to fix and {count(len(warnings), 'warning')}, "
+        "shown at the top of this card.")
+    status, note = draft["status"], None
+    if action == "reject":
+        status = "rejected"
+        st.toast(f"{name} rejected.")
+    elif errors:
+        status = "review" if status == "accepted" else status
+        note = ("error", f"{'Not accepted, but your edits are saved' if action == 'accept' else 'Saved'}. {result}")
+    elif action == "accept":
+        status = "accepted"
+        st.toast(f"{name} accepted.", icon="✅")
+    else:
+        note = ("warning" if warnings else "success", f"Saved. {result}")
+    if status != draft["status"] and note:
+        notify(note[0], f"{name} moved back to the review list. {note[1]}")
+    update_draft(draft["draft_id"], **edited, status=status)
+    st.session_state.card_note = (draft["draft_id"], note)
+
+
 def render_card(draft: dict, specs: list[dict], state: dict) -> None:
     order_ids = [s["order_id"] for s in specs]
     order_ids += [o for o in draft["order_ids"] if o not in order_ids]
     key = f"{draft['draft_id']}-{draft['rev']}"
-    errors, warnings = check_scenario(draft, specs, state["drafts"])
     with st.container(border=True):
-        target = f" · written for {draft['target_item']}" if draft["target_item"] else ""
-        st.markdown(f"**{label(draft)}** · {draft['source']}{target}  \n"
-                    f"Covers: {', '.join(covers(draft)) or 'nothing'} · "
-                    f"Layers: {', '.join(layers_of(draft)) or 'none'}")
-        if errors:
-            st.error(md("**Fix before accepting**\n" + "".join(f"\n- {e}" for e in errors)))
-        if warnings:
-            st.warning(md("**Look at**\n" + "".join(f"\n- {w}" for w in warnings)))
-        if summary := summarize(draft):
-            st.markdown(md("**A correct agent**\n" + "".join(f"\n- {line}" for line in summary)))
+        findings = st.container()  # filled below, because it describes the edited version
+        a, b, c = st.columns(3)
+        customer = a.selectbox("Customer", CUSTOMERS, CUSTOMERS.index(draft["customer_id"]), key=f"cust-{key}")
+        orders = b.multiselect("Orders", order_ids, draft["order_ids"], key=f"orders-{key}")
+        conditions = c.multiselect("Conditions", CONDITIONS, draft["conditions"], key=f"cond-{key}")
+        messages = st.text_area('Customer messages ("||" separates turns)', draft["messages"], key=f"msg-{key}")
+        options = st.column_config.SelectboxColumn
+        table = st.data_editor(
+            checks_to_table(draft["checks"]), key=f"checks-{key}", num_rows="dynamic", hide_index=True,
+            column_config={
+                "accept": st.column_config.CheckboxColumn("accept", default=True,
+                                                          help="Untick to reject this check."),
+                "item_id": options("item", options=ITEM_IDS),
+                "layer": options("layer", options=list(LAYERS)),
+                "check_type": options("check type", options=list(CHECK_TYPES)),
+                "order_id": options("order", options=order_ids),
+                "outcome": options("outcome", options=OUTCOMES),
+                "amount": st.column_config.NumberColumn("amount", format="$%.2f"),
+                "tool": options("tool", options=TOOL_NAMES),
+                "first": options("first", options=TOOL_NAMES),
+                "then": options("then", options=TOOL_NAMES),
+                "max": st.column_config.NumberColumn("max", min_value=0, step=1),
+                "description": st.column_config.TextColumn("description", width="large"),
+                "check_id": None,
+            })
+        notes = st.text_area("Grader notes", draft["grader_notes"], key=f"notes-{key}", height=68)
 
-        with st.form(f"form-{key}", border=False):
-            a, b, c = st.columns(3)
-            customer = a.selectbox("Customer", CUSTOMERS, CUSTOMERS.index(draft["customer_id"]), key=f"cust-{key}")
-            orders = b.multiselect("Orders", order_ids, draft["order_ids"], key=f"orders-{key}")
-            conditions = c.multiselect("Conditions", CONDITIONS, draft["conditions"], key=f"cond-{key}")
-            messages = st.text_area('Customer messages ("||" separates turns)', draft["messages"], key=f"msg-{key}")
-            options = st.column_config.SelectboxColumn
-            table = st.data_editor(
-                checks_to_table(draft["checks"]), key=f"checks-{key}", num_rows="dynamic", hide_index=True,
-                column_config={
-                    "accept": st.column_config.CheckboxColumn("accept", default=True,
-                                                              help="Untick to reject this check."),
-                    "item_id": options("item", options=ITEM_IDS),
-                    "layer": options("layer", options=list(LAYERS)),
-                    "check_type": options("check type", options=list(CHECK_TYPES)),
-                    "order_id": options("order", options=order_ids),
-                    "outcome": options("outcome", options=OUTCOMES),
-                    "amount": st.column_config.NumberColumn("amount", format="$%.2f"),
-                    "tool": options("tool", options=TOOL_NAMES),
-                    "first": options("first", options=TOOL_NAMES),
-                    "then": options("then", options=TOOL_NAMES),
-                    "max": st.column_config.NumberColumn("max", min_value=0, step=1),
-                    "description": st.column_config.TextColumn("description", width="large"),
-                    "check_id": None,
-                })
-            notes = st.text_area("Grader notes", draft["grader_notes"], key=f"notes-{key}", height=68)
-            x, y, z = st.columns(3)
-            accept = x.form_submit_button("Accept", type="primary", width="stretch")
-            save = y.form_submit_button("Save edits and re-check", width="stretch")
-            reject = z.form_submit_button("Reject", width="stretch")
-
-    if accept or save or reject:
         edited = {"customer_id": customer, "order_ids": orders, "conditions": conditions,
                   "messages": messages.strip(), "checks": table_to_checks(table), "grader_notes": notes}
-        still_broken, _ = check_scenario({**draft, **edited}, specs, state["drafts"])
-        if reject:
-            status = "rejected"
-        elif still_broken:
-            status = "review"
-            if accept or draft["status"] == "accepted":
-                notify("error", f"{label(draft)} is not accepted yet: it has problems to fix.")
-        else:
-            status = "accepted" if accept else draft["status"]
-        update_draft(draft["draft_id"], **edited, status=status)
-        st.rerun()
+        unsaved = any(draft[k] != v for k, v in edited.items())
+        current = {**draft, **edited}
+        errors, warnings = check_scenario(current, specs, state["drafts"])
+
+        with findings:
+            target = f" · written for {draft['target_item']}" if draft["target_item"] else ""
+            st.markdown(f"**{label(draft)}** · {draft['source']}{target}  \n"
+                        f"Covers: {', '.join(covers(current)) or 'nothing'} · "
+                        f"Layers: {', '.join(layers_of(current)) or 'none'}")
+            if errors:
+                st.error(md("**Fix before accepting**\n" + "".join(f"\n- {e}" for e in errors)))
+            if warnings:
+                st.warning(md("**Look at**\n" + "".join(f"\n- {w}" for w in warnings)))
+            if summary := summarize(current):
+                st.markdown(md("**A correct agent**\n" + "".join(f"\n- {line}" for line in summary)))
+
+        buttons = [("accept", "Accept"), ("save", "Save edits and re-check"), ("reject", "Reject")]
+        for column, (action, text) in zip(st.columns(3), buttons):
+            column.button(text, key=f"{action}-{key}", type="primary" if action == "accept" else "secondary",
+                          on_click=on_card_action, args=(draft["draft_id"], action), width="stretch")
+
+        clicked_id, action = st.session_state.get("card_action") or (None, None)
+        note_id, note = st.session_state.get("card_note") or (None, None)
+        if clicked_id == draft["draft_id"]:
+            with st.spinner("Saving and checking..."):
+                time.sleep(TABLE_EDIT_DELAY)
+            st.empty()  # if a late table edit has arrived, this restarts the run with that edit
+            finish_card_action(action, draft, edited, errors, warnings)
+            st.session_state.card_action = None
+            st.rerun()
+        elif unsaved:
+            st.info("You have unsaved edits. The checks above already include them.")
+        elif note and note_id == draft["draft_id"]:
+            getattr(st, note[0])(note[1])
 
 
 def render_review_step(specs: list[dict], state: dict) -> None:
