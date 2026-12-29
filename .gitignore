@@ -4,6 +4,7 @@ approvals.json
 tickets.json
 scenario_drafts.json
 eval_runs/
+test_scenario_results.jsonl
 trace_log.jsonl
 *.tmp
 
